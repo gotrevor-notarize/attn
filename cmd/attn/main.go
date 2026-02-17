@@ -18,6 +18,7 @@ import (
 
 	"github.com/victorarias/attn/internal/client"
 	"github.com/victorarias/attn/internal/config"
+	slackpkg "github.com/victorarias/attn/internal/slack"
 	"github.com/victorarias/attn/internal/daemon"
 	"github.com/victorarias/attn/internal/status"
 	"github.com/victorarias/attn/internal/wrapper"
@@ -45,6 +46,8 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "help", "--help", "-h":
+		runHelp()
 	case "daemon":
 		runDaemon()
 	case "status":
@@ -67,8 +70,125 @@ func main() {
 			runWrapper()
 		} else {
 			fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
+			fmt.Fprintf(os.Stderr, "Run 'attn help' for usage.\n")
 			os.Exit(1)
 		}
+	}
+}
+
+func runHelp() {
+	// attn help <command> → subcommand help
+	if len(os.Args) >= 3 {
+		runSubcommandHelp(os.Args[2])
+		return
+	}
+
+	fmt.Print(`attn - orchestrate multiple AI coding sessions
+
+Usage:
+  attn                          Open app (or start session inside app)
+  attn <command> [args]         Run a command
+  attn [flags]                  Start session with flags (inside app)
+
+Session flags (inside app):
+  -s <label>                    Session label (default: directory name)
+  --resume <session_id>         Resume a previous session
+  --resume                      Open agent's resume picker
+  --fork-session                Fork the resumed session (Claude only)
+
+Commands:
+  status                        Session summary for tmux status bar
+  list                          List all sessions (JSON)
+  subscribe <channel> [thread]  Subscribe session to Slack thread/channel
+  unsubscribe <channel> [thread] Unsubscribe from Slack thread/channel
+  subscriptions                 List active thread subscriptions
+  daemon                        Run daemon in foreground
+  help [command]                Show help (or help for a command)
+
+Environment:
+  ATTN_SESSION_ID               Current session ID (set automatically)
+  ATTN_AGENT                    Agent backend: "claude" or "codex" (default: codex)
+  ATTN_CLAUDE_EXECUTABLE        Path to claude binary (default: claude)
+  ATTN_CODEX_EXECUTABLE         Path to codex binary (default: codex)
+  ATTN_INSIDE_APP               Set to "1" when running inside the desktop app
+  DEBUG                         Set to "debug" or "trace" for verbose logging
+
+Run 'attn help <command>' for details on a specific command.
+`)
+}
+
+func runSubcommandHelp(cmd string) {
+	switch cmd {
+	case "status":
+		fmt.Print(`Usage: attn status
+
+Output a compact session summary for use in tmux status bars.
+Shows session states (working, waiting, idle) with emoji indicators.
+
+tmux config example:
+  set -g status-interval 5
+  set -g status-right '#(attn status)'
+`)
+	case "list":
+		fmt.Print(`Usage: attn list
+
+List all registered sessions as JSON on stdout.
+Useful for scripting and integration with other tools.
+`)
+	case "subscribe":
+		fmt.Print(`Usage: attn subscribe [options] <channel_id> [thread_ts]
+
+Subscribe the current session to a Slack thread or entire channel.
+Messages are delivered via the attn daemon using Socket Mode.
+Omit thread_ts to subscribe to all messages in the channel.
+
+Options:
+  --platform <name>   Chat platform (default: slack)
+  --name <name>       Channel display name (auto-resolved if omitted)
+  --session <id>      Target session ID (default: $ATTN_SESSION_ID)
+
+Examples:
+  attn subscribe C0ACJPC1LQ2                    # all messages in channel
+  attn subscribe C0ACJPC1LQ2 1707000000.000000  # specific thread
+  attn subscribe --session abc123 C0ACJPC1LQ2   # subscribe another session
+`)
+	case "unsubscribe":
+		fmt.Print(`Usage: attn unsubscribe [options] <channel_id> [thread_ts]
+
+Unsubscribe the current session from a Slack thread or channel.
+Omit thread_ts to unsubscribe from the channel-wide subscription.
+Requires ATTN_SESSION_ID to be set.
+
+Options:
+  --platform <name>   Chat platform (default: slack)
+`)
+	case "subscriptions":
+		fmt.Print(`Usage: attn subscriptions [options]
+
+List all active thread subscriptions as JSON.
+
+Options:
+  --session <id>      Filter by session ID
+`)
+	case "daemon":
+		fmt.Print(`Usage: attn daemon
+
+Run the attn daemon in the foreground.
+The daemon listens on ~/.attn/attn.sock (unix socket) and
+ws://localhost:9849 (WebSocket) for real-time updates.
+
+Normally started automatically when needed. Use this for debugging.
+Logs go to ~/.attn/daemon.log.
+`)
+	case "help":
+		fmt.Print(`Usage: attn help [command]
+
+Show help for attn or a specific command.
+`)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
+		fmt.Fprintf(os.Stderr, "Run 'attn help' for available commands.\n")
+		os.Exit(1)
 	}
 }
 
@@ -111,48 +231,71 @@ func runSubscribe() {
 	fs := flag.NewFlagSet("subscribe", flag.ExitOnError)
 	platform := fs.String("platform", "slack", "Chat platform (slack, discord, etc.)")
 	channelName := fs.String("name", "", "Channel display name (optional)")
+	sessionFlag := fs.String("session", "", "Target session ID (subscribe a different session instead of current)")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: attn subscribe [options] <channel_id> <thread_ts>\n\n")
-		fmt.Fprintf(os.Stderr, "Subscribe current session to a chat thread.\n")
-		fmt.Fprintf(os.Stderr, "Requires ATTN_SESSION_ID to be set.\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: attn subscribe [options] <channel_id> [thread_ts]\n\n")
+		fmt.Fprintf(os.Stderr, "Subscribe a session to a chat thread or entire channel.\n")
+		fmt.Fprintf(os.Stderr, "Omit thread_ts to subscribe to all messages in the channel.\n")
+		fmt.Fprintf(os.Stderr, "Uses --session if provided, otherwise ATTN_SESSION_ID.\n\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(os.Args[2:])
 
 	args := fs.Args()
-	if len(args) < 2 {
+	if len(args) < 1 {
 		fs.Usage()
 		os.Exit(1)
 	}
 
-	sessionID := os.Getenv("ATTN_SESSION_ID")
+	sessionID := *sessionFlag
 	if sessionID == "" {
-		fmt.Fprintln(os.Stderr, "error: ATTN_SESSION_ID not set")
-		os.Exit(1)
+		sessionID = os.Getenv("ATTN_SESSION_ID")
+		if sessionID == "" {
+			fmt.Fprintln(os.Stderr, "error: ATTN_SESSION_ID not set and --session not provided")
+			os.Exit(1)
+		}
+	}
+
+	channelID := args[0]
+	threadTS := "*" // channel-wide subscription
+	if len(args) >= 2 {
+		threadTS = args[1]
+	}
+
+	// Auto-resolve channel name from Slack API if not provided
+	if *channelName == "" && *platform == "slack" {
+		if auth, err := slackpkg.LoadAuth(); err == nil {
+			*channelName = slackpkg.ResolveChannelName(auth.BotToken, channelID)
+		}
 	}
 
 	c := client.New("")
-	err := c.SubscribeThread(*platform, args[0], args[1], sessionID, *channelName)
+	err := c.SubscribeThread(*platform, channelID, threadTS, sessionID, *channelName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Subscribed to %s thread %s:%s\n", *platform, args[0], args[1])
+	if threadTS == "*" {
+		fmt.Printf("Subscribed to all messages in %s channel %s\n", *platform, channelID)
+	} else {
+		fmt.Printf("Subscribed to %s thread %s:%s\n", *platform, channelID, threadTS)
+	}
 }
 
 func runUnsubscribe() {
 	fs := flag.NewFlagSet("unsubscribe", flag.ExitOnError)
 	platform := fs.String("platform", "slack", "Chat platform (slack, discord, etc.)")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: attn unsubscribe [options] <channel_id> <thread_ts>\n\n")
-		fmt.Fprintf(os.Stderr, "Unsubscribe current session from a chat thread.\n")
+		fmt.Fprintf(os.Stderr, "Usage: attn unsubscribe [options] <channel_id> [thread_ts]\n\n")
+		fmt.Fprintf(os.Stderr, "Unsubscribe current session from a chat thread or entire channel.\n")
+		fmt.Fprintf(os.Stderr, "Omit thread_ts to unsubscribe from the channel-wide subscription.\n")
 		fmt.Fprintf(os.Stderr, "Requires ATTN_SESSION_ID to be set.\n\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(os.Args[2:])
 
 	args := fs.Args()
-	if len(args) < 2 {
+	if len(args) < 1 {
 		fs.Usage()
 		os.Exit(1)
 	}
@@ -163,13 +306,23 @@ func runUnsubscribe() {
 		os.Exit(1)
 	}
 
+	channelID := args[0]
+	threadTS := "*"
+	if len(args) >= 2 {
+		threadTS = args[1]
+	}
+
 	c := client.New("")
-	err := c.UnsubscribeThread(*platform, args[0], args[1], sessionID)
+	err := c.UnsubscribeThread(*platform, channelID, threadTS, sessionID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Unsubscribed from %s thread %s:%s\n", *platform, args[0], args[1])
+	if threadTS == "*" {
+		fmt.Printf("Unsubscribed from %s channel %s\n", *platform, channelID)
+	} else {
+		fmt.Printf("Unsubscribed from %s thread %s:%s\n", *platform, channelID, threadTS)
+	}
 }
 
 func runSubscriptions() {
