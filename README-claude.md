@@ -56,16 +56,23 @@ Session A                    Slack                       Daemon                 
 
 ```bash
 # Subscribe current session to a Slack thread
-# Requires ATTN_SESSION_ID env var (set automatically by attn wrapper)
 attn subscribe <channel_id> <thread_ts>
-attn subscribe -name "channel-name" C0ACFJ7PN2Z 1770673905.431819
+
+# Subscribe to all messages in a channel (omit thread_ts)
+attn subscribe <channel_id>
+
+# Subscribe a different session
+attn subscribe --session <session_id> <channel_id> <thread_ts>
 
 # Unsubscribe
-attn unsubscribe <channel_id> <thread_ts>
+attn unsubscribe <channel_id> [thread_ts]
 
 # List all active subscriptions (JSON output)
 attn subscriptions
-attn subscriptions -session <session_id>
+attn subscriptions --session <session_id>
+
+# See full help
+attn help subscribe
 ```
 
 ### Quick Start: Two Sessions Talking
@@ -171,6 +178,38 @@ Thread subscription flow:
 2. Daemon stores in SQLite, starts Slack monitor if needed
 3. Daemon broadcasts `subscriptions_updated` to WebSocket clients
 4. On thread reply: daemon matches subscription, runs `cc-send` to deliver
+
+## Git & Distribution
+
+**Remotes:**
+- `origin` — victorarias/attn (upstream). Fetch only. Push is disabled (`no_push_to_upstream`).
+- `fork` — gotrevor-notarize/attn (our fork). Push here.
+
+**Never push to origin.** We don't have write access to Victor's repo. Origin push URL is
+set to a bogus value so `git push origin` fails loudly instead of hanging on auth.
+
+**Workflow:**
+```bash
+# Work on main-local branch (tracks local changes on top of upstream)
+git commit -m "description"
+git push fork main-local
+
+# To PR upstream (if ever): create a feature branch, push to fork, gh pr create against origin
+```
+
+**Binary distribution** (for home machine / other machines):
+```bash
+cd ~/third/attn-private
+./publish.sh              # builds from ~/third/attn, uploads to gotrevor-notarize/attn-private releases
+./publish.sh v1.0.2       # with explicit version tag
+```
+
+On the target machine:
+```bash
+gh release download --repo gotrevor-notarize/attn-private --pattern 'attn'
+chmod +x attn && mv attn ~/.local/bin/
+# or: cd ~/third/attn-private && ./fetch.sh
+```
 
 ## Build
 
